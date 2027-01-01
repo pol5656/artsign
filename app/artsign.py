@@ -11,20 +11,24 @@ signing, and this program refuses anything that looks like one.
   artsign.py --node --web 127.0.0.1:47880
                         also answer scanned codes, behind your own web server
 """
-import argparse, base64, hashlib, ipaddress, json, os, random, re, secrets, socket, sqlite3, sys, threading, time, urllib.parse, urllib.request, warnings, webbrowser
+import argparse, base64, hashlib, ipaddress, json, os, random, re, secrets, socket, sqlite3, ssl, sys, threading, time, urllib.parse, urllib.request, warnings, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import certifi
 import pysequoia
 import RNS
+from RNS.vendor.configobj import ConfigObj
 
-VERSION = "7.0"
+VERSION = "7.1"
 warnings.filterwarnings("ignore", category=DeprecationWarning, message="Use Tsk")
 PORT = int(os.environ.get("ARTSIGN_PORT", 47873))
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 FAST = bool(os.environ.get("ARTSIGN_TEST"))          # shorter timers for the test suite
 ANNOUNCE_EVERY = 8 if FAST else 6 * 3600
 SYNC_EVERY = 4 if FAST else 600
+HOST_EVERY = 4 if FAST else 120                       # how often to compare records with a website we are connected to
+TLS = ssl.create_default_context(cafile=certifi.where())
 IDLE_EXIT = 30 * 60
 MAX_KEY, MAX_VOUCH, MAX_PREVIEW = 24_000, 12_000, 24_000   # bytes
 WORKS_LIMIT = 500_000_000
@@ -283,6 +287,12 @@ def summary(ids):
 
 # ---------------------------------------------------------------- Reticulum nodes
 
+def connect_tcp(rns, name, host, port, temporary=False):
+    """Add a connection while running. Reticulum needs its own settings type here: with a plain dict it exits the program."""
+    c = ConfigObj({name: {"type": "TCPClientInterface", "enabled": "Yes", "target_host": host, "target_port": str(port), "bootstrap_only": "Yes" if temporary else "No"}})[name]
+    c["name"] = name; rns._synthesize_interface(c, name)
+
+
 class Nodes:
     """Starter nodes get us in. Reticulum then discovers better ones, and we remember those for next time."""
 
@@ -321,12 +331,13 @@ class Nodes:
         spare = [b for b in best if b not in a]
         return a + rest[:3], rest[3:] + spare
 
-    def write_config(self, d):
+    def write_config(self, d, listen=None, server=False):
         first, self.spare = self.choose()
         c = ["[reticulum]", "enable_transport = No", "share_instance = No", "discover_interfaces = Yes", "autoconnect_discovered_interfaces = 3"]
         if FAST: c += ["required_discovery_value = 1"]
         c += ["[logging]", f"loglevel = {os.environ.get('ARTSIGN_LOG', 3)}", "[interfaces]"]
-        if not FAST: c += ["[[Local network]]", "type = AutoInterface", "enabled = Yes"]
+        if listen: c += ["[[Art Sign visitors]]", "type = TCPServerInterface", "enabled = Yes", "listen_ip = 0.0.0.0", f"listen_port = {listen}"]
+        if not FAST and not server: c += ["[[Local network]]", "type = AutoInterface", "enabled = Yes"]
         for n in first:
             h, p = n.rsplit(":", 1)
             c += [f"[[Start {n.replace('[', '').replace(']', '')}]]", "type = TCPClientInterface", "enabled = Yes", f"target_host = {h}", f"target_port = {p}", "bootstrap_only = Yes"]
@@ -339,31 +350,56 @@ class Nodes:
         for _ in range(min(2, len(self.spare))):
             n = self.spare.pop(0); h, p = n.rsplit(":", 1)
             if f"Start {n}" in names: continue
-            try: rns._synthesize_interface({"name": f"Start {n}", "type": "TCPClientInterface", "enabled": "Yes", "target_host": h, "target_port": p, "bootstrap_only": "Yes"}, f"Start {n}")
+            try: connect_tcp(rns, f"Start {n}", h, p, temporary=True)
             except Exception as e: RNS.log(f"Could not add {n}: {e}", RNS.LOG_WARNING)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a): return None
+
+
+def ask_host(address):
+    """Ask an Art Sign website how to reach its copy. Returns (ip, port, node). Never contacts private addresses."""
+    if not (ENTRANCE.fullmatch(address) or FAST): raise ValueError("address")
+    u = urllib.parse.urlsplit(address)
+    found = [x[4][0] for x in socket.getaddrinfo(u.hostname, u.port or 443, proto=socket.IPPROTO_TCP)]
+    if not FAST and not all(ipaddress.ip_address(x).is_global for x in found): raise ValueError("private address")
+    op = urllib.request.build_opener(NoRedirect, urllib.request.HTTPSHandler(context=TLS))
+    d = json.loads(op.open(address + "/node", timeout=10).read(2000))
+    if d.get("app") != "artsign" or not re.fullmatch(r"[0-9a-f]{32}", d["node"]) or not isinstance(d["port"], int) or not 0 < d["port"] < 65536: raise ValueError("answer")
+    return ([x for x in found if ":" not in x] or found)[0], d["port"], d["node"]
 
 
 class Mesh:
     aspect_filter = "artsign.node.v1"
 
-    def __init__(self, home, store, web=False):
+    def __init__(self, home, store, web=False, entrance=None, own=None, port=None):
+        """entrance: the website to connect to. own and port: set when this copy is itself a website."""
+        self.entrance, self.own, self.port, self.linked, self.hosts_path = entrance, own, port, {}, home / "hosts.json"
+        try: self.hosts = json.loads(self.hosts_path.read_text())
+        except Exception: self.hosts = {}
         self.web, self.web_peers, self.holders, self.synced, self.published = web, set(), {}, {}, 0
         self.store, self.nodes, self.peers_path = store, Nodes(home), home / "peers.json"
         try: self.peers = json.loads(self.peers_path.read_text())
         except Exception: self.peers = {}
-        self.nodes.write_config(home / "reticulum")
+        self.nodes.write_config(home / "reticulum", port if web else None, web)
         self.rns = RNS.Reticulum(str(home / "reticulum"))
         idp = home / "node-identity"                            # random, not linked to any artist key
         ident = RNS.Identity.from_file(str(idp)) if idp.exists() else None
         if not ident: ident = RNS.Identity(); ident.to_file(str(idp))
         self.dest = RNS.Destination(ident, RNS.Destination.IN, RNS.Destination.SINGLE, "artsign", "node", "v1")
-        for path, fn in (("/sum", self.r_sum), ("/ids", self.r_ids), ("/get", self.r_get), ("/who", self.r_who), ("/put", self.r_put), ("/works", self.r_works), ("/work", self.r_work), ("/offer", self.r_offer), ("/pwork", self.r_pwork)):
+        for path, fn in (("/sum", self.r_sum), ("/ids", self.r_ids), ("/get", self.r_get), ("/who", self.r_who), ("/put", self.r_put), ("/works", self.r_works), ("/work", self.r_work), ("/offer", self.r_offer), ("/pwork", self.r_pwork), ("/hosts", self.r_hosts)):
             self.dest.register_request_handler(path, response_generator=self.guard(fn), allow=RNS.Destination.ALLOW_ALL)
         RNS.Transport.register_announce_handler(self)
-        self.used, self.urgent, self.wake, self.last_sync, self.busy = {}, set(), threading.Event(), 0, threading.Semaphore(6)
-        for t in (self.upkeep, self.syncer): threading.Thread(target=t, daemon=True).start()
+        self.visited = float("-inf"); self.used, self.urgent, self.wake, self.last_sync, self.busy = {}, set(), threading.Event(), 0, threading.Semaphore(6)
+        for t in (self.upkeep, self.syncer, self.host_keeper): threading.Thread(target=t, daemon=True).start()
 
-    def online(self): return [i for i in RNS.Transport.interfaces if getattr(i, "online", False) and (getattr(i, "target_ip", None) or type(i).__name__ == "AutoInterfacePeer")]
+    def near(self):
+        """Copies we compared records with in the last 15 minutes."""
+        recent = time.monotonic() - 900
+        return sum(t > recent for t in self.synced.values()) or int(self.visited > recent)
+
+    def online(self): return [i for i in RNS.Transport.interfaces if getattr(i, "online", False) and not getattr(i, "parent_interface", None) and (getattr(i, "target_ip", None) or type(i).__name__ == "AutoInterfacePeer")]
 
     # ---- answering other copies
     def guard(self, fn):
@@ -374,12 +410,13 @@ class Mesh:
             try: return fn(data)
             except Exception as e: RNS.log(f"Bad request {path}: {e!r}", RNS.LOG_DEBUG); return None
         return handler
-    def r_sum(self, d): return summary(self.store.ids())
+    def r_sum(self, d): self.visited = time.monotonic(); return summary(self.store.ids())
     def r_ids(self, d): want = {int(x) for x in d[:BUCKETS]}; return [i for i in self.store.ids() if bucket(i) in want][:4000]
     def r_get(self, d): return self.store.pack([i for i in d[:400] if isinstance(i, str) and re.fullmatch(r"K[01][0-9a-f]{64}|L[0-9a-f]{64}\d{10}|V[0-9a-f]{128}", i)])
     def r_who(self, d): return self.store.about([f for f in d[:10] if isinstance(f, str) and FPR.fullmatch(f)], limit=10)
     def r_put(self, d): return self.store.add(d["keys"][:40], d["vouches"][:60], d.get("listings", [])[:40])
 
+    def r_hosts(self, d): return [a for a in dict.fromkeys([self.own, self.entrance] + sorted(self.hosts, key=lambda a: -self.hosts[a]["worked"])) if a and (a == self.own or self.hosts.get(a, {}).get("worked"))][:20]
     def r_works(self, d): return self.store.works()
     def r_work(self, d):
         w = self.store.work(d) if isinstance(d, str) and WORK_ID.fullmatch(d) else None
@@ -400,9 +437,10 @@ class Mesh:
         """Open a link. A route that fails is dropped and looked up again, because nodes come and go."""
         raw, end = bytes.fromhex(h), time.monotonic() + wait
         while time.monotonic() < end:
-            if not RNS.Transport.has_path(raw): RNS.Transport.request_path(raw)
+            asked = float("-inf")
             while not (RNS.Transport.has_path(raw) and RNS.Identity.recall(raw)):
                 if time.monotonic() > end: return None
+                if time.monotonic() - asked > 4: asked = time.monotonic(); RNS.Transport.request_path(raw)   # the first one is lost if we were still connecting
                 time.sleep(.1)
             link, part = RNS.Link(RNS.Destination(RNS.Identity.recall(raw), RNS.Destination.OUT, RNS.Destination.SINGLE, "artsign", "node", "v1")), min(end, time.monotonic() + max(4, wait / 2))
             while link.status != RNS.Link.ACTIVE and link.status != RNS.Link.CLOSED and time.monotonic() < part: time.sleep(.05)
@@ -437,7 +475,10 @@ class Mesh:
                     self.store.add(r.get("keys", [])[:20], r.get("vouches", [])[:20], r.get("listings", [])[:20])
                 give = sorted(i for i in mine if bucket(i) in diff and i not in have and not (i[0] == "K" and "K1" + i[2:] in have))
                 for n in range(0, min(len(give), 200), 20): self.ask(link, "/put", self.store.pack(give[n:n + 20]))
-            self.synced[h] = begun; self.sync_works(link, h); self.last_sync = time.time(); return True
+            self.synced[h] = begun; self.sync_works(link, h)
+            for a in (self.ask(link, "/hosts", None) or [])[:20]:
+                if isinstance(a, str) and len(a) <= 100 and (ENTRANCE.fullmatch(a) or FAST) and a != self.own and len(self.hosts) < 100: self.hosts.setdefault(a, {"worked": 0})
+            self.last_sync = time.time(); return True
         finally: link.teardown()
 
     def sync_works(self, link, h):
@@ -498,6 +539,41 @@ class Mesh:
         self.urgent.update(random.sample(web, min(3, len(web))) + random.sample(list(self.peers), min(4, len(self.peers)))); self.wake.set()
 
     # ---- background work
+    def host_keeper(self):
+        """Connect straight to Art Sign websites. Waiting to hear of each other over the public network is slow and can fail."""
+        tried, pick = {}, []
+        while True:
+            try:
+                good = sorted((a for a in self.hosts if a != self.entrance), key=lambda a: -self.hosts[a]["worked"])[:10]
+                pick = [a for a in pick if a in self.hosts and a != self.entrance][:2]
+                pick += random.sample([a for a in good if a not in pick], min(2 - len(pick), len([a for a in good if a not in pick])))
+                for a in [self.entrance] + pick:
+                    now = time.monotonic()
+                    if not a or a == self.own: continue
+                    if a in self.linked:
+                        node, due = self.linked[a]
+                        if now >= due: self.linked[a][1] = now + (HOST_EVERY if node in self.synced else min(HOST_EVERY, 25)); self.urgent.add(node); self.wake.set()
+                        if self.synced.get(node, -1e9) > now - 3 * HOST_EVERY: self.hosts.setdefault(a, {})["worked"] = time.time()
+                        elif now - tried[a] > (20 if FAST else 900): del self.linked[a]   # no luck for a while: ask its address again
+                        continue
+                    if now - tried.get(a, -1e9) < (3 if FAST else 60): continue
+                    tried[a] = now
+                    try: ip, port, node = ask_host(a)
+                    except Exception as e: RNS.log(f"{a} does not answer: {e}", RNS.LOG_NOTICE); a in pick and not self.hosts[a]["worked"] and self.hosts.pop(a); continue
+                    if node == self.dest.hash.hex(): self.own = a; continue
+                    name = f"Website {ip} {port}"
+                    if name not in {i.name for i in RNS.Transport.interfaces}:
+                        connect_tcp(self.rns, name, ip, port)
+                    self.linked[a] = [node, now]; self.peers[node] = time.time(); self.web_peers.add(node)
+                    RNS.log(f"Connecting to {a} on port {port}", RNS.LOG_NOTICE)
+                self.hosts_path.write_text(json.dumps(self.hosts))
+            except Exception as e: RNS.log(f"Websites: {e!r}", RNS.LOG_WARNING)
+            time.sleep(1 if FAST else 5)
+
+    def report(self):
+        n = lambda t: self.store.q(f"SELECT count(*) FROM {t}")[0][0]
+        RNS.log(f"Status: {len(self.online())} Reticulum connections, {len(self.peers)} copies known, {self.near()} compared in the last 15 minutes, {n('keys')} artists, {n('works')} signed pictures", RNS.LOG_NOTICE)
+
     def syncer(self):
         nxt = time.monotonic() + SYNC_EVERY
         while True:
@@ -518,8 +594,9 @@ class Mesh:
                 up = {str(i) for i in self.online()}
                 if up: down = now
                 elif now - down > (6 if FAST else 45): down = now; self.nodes.rescue(self.rns)
-                if up and (now - announced > ANNOUNCE_EVERY or (up - seen and now - announced > (3 if FAST else 600))): announced = now; self.dest.announce(app_data=b"web" if self.web else None)
+                if up and (now - announced > (ANNOUNCE_EVERY if self.near() else min(ANNOUNCE_EVERY, 1800)) or (up - seen and now - announced > (3 if FAST else 600))): announced = now; self.dest.announce(app_data=b"web" if self.web else None)
                 seen = up
+                if tick in (12, 24) or tick % 120 == 0: self.report()
                 if tick % 12 == 0: self.nodes.learn(); self.peers_path.write_text(json.dumps(self.peers))
             except Exception as e: RNS.log(f"Upkeep: {e!r}", RNS.LOG_WARNING)
 
@@ -548,7 +625,7 @@ class Web(BaseHTTPRequestHandler):
         Web.last = time.monotonic()
         if not self.allowed(self.path.startswith("/api/")): return self.reply(403, {"error": "forbidden"})
         if self.path == "/": return self.reply(200, self.page.replace(b"__ENTRANCE__", self.entrance.encode()), "text/html; charset=utf-8")
-        if self.path == "/api/status": return self.reply(200, {"app": "artsign", "connected": bool(self.mesh.online()), "copies": len(self.mesh.peers), "reached": sum(t > self.mesh.published for t in self.mesh.synced.values())})
+        if self.path == "/api/status": return self.reply(200, {"app": "artsign", "connected": bool(self.mesh.online()), "copies": len(self.mesh.peers), "near": self.mesh.near(), "reached": sum(t > self.mesh.published for t in self.mesh.synced.values())})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -575,7 +652,7 @@ class Web(BaseHTTPRequestHandler):
             if self.path == "/api/entrance":
                 e = str(d["address"]).strip().lower().rstrip("/")
                 if not ENTRANCE.fullmatch(e): raise ValueError("address")
-                (data_dir() / "entrance.txt").write_text(e + "\n"); Web.entrance = e; return self.reply(200, {"address": e})
+                (data_dir() / "entrance.txt").write_text(e + "\n"); Web.entrance = self.mesh.entrance = e; return self.reply(200, {"address": e})
             if self.path == "/api/hide" and FPR.fullmatch(d["artist"]):
                 self.store.q("INSERT OR IGNORE INTO hidden VALUES(?)", d["artist"]); return self.reply(200, {})
             if self.path == "/api/unhide": self.store.q("DELETE FROM hidden"); return self.reply(200, {})
@@ -586,7 +663,7 @@ class Web(BaseHTTPRequestHandler):
                 return self.reply(200, {"id": i})
             if self.path == "/api/work-status" and WORK_ID.fullmatch(d["id"]):
                 ok = False
-                try: ok = urllib.request.urlopen(f"{self.entrance}/r/{d['id']}", timeout=6).status == 200
+                try: ok = urllib.request.urlopen(f"{self.entrance}/r/{d['id']}", timeout=6, context=TLS if self.entrance.startswith("https") else None).status == 200
                 except Exception: pass
                 n = len(self.mesh.holders.get(d["id"], ()))
                 if not ok: self.mesh.spread()
@@ -617,7 +694,7 @@ class Entrance(Web):
         """Ask Cloudflare whether this token came from a person, on this website, for this page."""
         if not isinstance(token, str) or not 0 < len(token) <= 2048: return False
         data = urllib.parse.urlencode({"secret": self.secret, "response": token}).encode()
-        try: r = json.load(urllib.request.urlopen(self.verify_url or "https://challenges.cloudflare.com/turnstile/v0/siteverify", data, timeout=10))
+        try: r = json.load(urllib.request.urlopen(self.verify_url or "https://challenges.cloudflare.com/turnstile/v0/siteverify", data, timeout=10, context=None if self.verify_url else TLS))
         except Exception as e: RNS.log(f"Could not reach Cloudflare: {e!r}", RNS.LOG_WARNING); return False
         return r.get("success") is True and r.get("action") == "directory" and r.get("hostname") == self.headers.get("Host", "").split(":")[0]
 
@@ -649,6 +726,7 @@ class Entrance(Web):
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/" or re.fullmatch(r"/q/[a-z2-7]{52}", path, re.I): return self.reply(200, self.scan, "text/html; charset=utf-8")
+        if path == "/node": return self.reply(200, {"app": "artsign", "version": VERSION, "node": self.mesh.dest.hash.hex(), "port": self.mesh.port, "connections": len(self.mesh.online()), "copies": self.mesh.near()})
         if path == "/artists": return self.reply(200, self.artists, "text/html; charset=utf-8", "strict-origin")   # Cloudflare needs to see the website's name
         m = re.fullmatch(r"/r/([A-Z2-7]{52})", path)
         if not m: return self.reply(404, {"error": "not found"})
@@ -676,6 +754,7 @@ def main():
     a.add_argument("--node", action="store_true", help="run without a page, for a computer that stays on")
     a.add_argument("--check", action="store_true", help="test the starter nodes and exit")
     a.add_argument("--web", metavar="ADDRESS:PORT", help="with --node: answer scanned codes here, behind a web server")
+    a.add_argument("--port", type=int, default=4242, help="with --web: the port other copies connect to (default 4242)")
     a.add_argument("--no-browser", action="store_true", help=argparse.SUPPRESS)
     o = a.parse_args(); home = data_dir(); home.mkdir(parents=True, exist_ok=True)
     if sys.platform != "win32": os.chmod(home, 0o700)
@@ -696,7 +775,10 @@ def main():
         except FileNotFoundError: pass
         if not store.roots: sys.exit(f"Put your artist code in {home / 'artists.txt'} first. The website shows your art and art by artists you confirmed.")
         store.pin(store.roots)
-    mesh = Mesh(home, store, web=bool(o.web))
+    custom = home / "entrance.txt"; entrance = (custom if custom.exists() else HERE / "entrance.txt").read_text().strip().rstrip("/")
+    if not (ENTRANCE.fullmatch(entrance) or FAST): sys.exit("entrance.txt must look like https://art.example.com")
+    own = home / "address.txt"; own = own.read_text().strip().rstrip("/") if o.web and own.exists() else None
+    mesh = Mesh(home, store, web=bool(o.web), entrance=entrance, own=own, port=o.port if o.web else None)
     if o.web:
         host, port = o.web.rsplit(":", 1); Entrance.mesh, Entrance.store, Entrance.scan = mesh, store, (HERE / "scan.html").read_bytes()
         on = bool(Entrance.site_key and Entrance.secret)
@@ -706,8 +788,7 @@ def main():
         class Public(ThreadingHTTPServer): daemon_threads = True
         threading.Thread(target=Public((host, int(port)), Entrance).serve_forever, daemon=True).start()
     if srv:
-        own = home / "entrance.txt"; Web.entrance = (own if own.exists() else HERE / "entrance.txt").read_text().strip().rstrip("/")
-        if not (ENTRANCE.fullmatch(Web.entrance) or FAST): sys.exit("entrance.txt must look like https://art.example.com")
+        Web.entrance = entrance
         Web.mesh, Web.store, Web.page, Web.last = mesh, store, (HERE / "page.html").read_bytes(), time.monotonic()
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         if not o.no_browser: webbrowser.open(url)

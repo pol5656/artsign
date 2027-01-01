@@ -46,9 +46,11 @@ More hosts make the network stronger. It takes one server, one domain and a few 
 
 There is no captcha inside the app. It has no server that could check one, and anybody could run a changed copy without it. Someone determined can still add many fake profiles there, but can't make them look confirmed.
 
-## Nodes
+## How copies find each other
 
-The app starts from public Reticulum nodes in [`app/starter-nodes.txt`](app/starter-nodes.txt), discovers others, and remembers them for 90 days. `python app/artsign.py --check` tests which ones answer. If you run a stable public node, please suggest it.
+The app connects straight to one Art Sign website, the one in `app/entrance.txt` or chosen in the app, and learns about others from it. It remembers them, so it keeps working if the first one closes.
+
+It also uses the public Reticulum network. There it starts from the nodes in [`app/starter-nodes.txt`](app/starter-nodes.txt), discovers others, and remembers them for 90 days. `python app/artsign.py --check` tests which ones answer. If you run a stable public node, please suggest it.
 
 ## For developers
 
@@ -65,7 +67,7 @@ Build the pages with `cd web && npm ci && python3 build.py`. The result is alway
 Run the tests on Linux:
 
     pip install -r app/requirements.txt pillow opencv-python-headless playwright && playwright install chromium
-    python3 tests/standalone.py    # also network.py, directory.py, codes.py and website.py
+    python3 tests/standalone.py    # also network.py, hosts.py, directory.py, codes.py and website.py
 
 They print `OK` or `BAD` for each check.
 

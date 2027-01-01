@@ -25,7 +25,22 @@ The installer puts the program in `/opt/artsign`, its data in `/var/lib/artsign`
 
 Codes on pictures use `https://`, so they don't work without this step.
 
-## 4. Turn on the directory (optional)
+## 4. Open port 4242
+
+The app connects straight to your server on TCP port 4242. Without it, copies can only meet over the public Reticulum network, which is slow and may not work.
+
+    sudo ufw allow 4242/tcp
+
+That is for ufw. Your hosting provider may have its own firewall as well. To use another port, run `sudo systemctl edit --full artsign`, add `--port 4343` to the end of the `ExecStart` line and restart. The app finds the new port by itself.
+
+Check it from **another** computer:
+
+    curl https://art.example.com/node
+    nc -vz art.example.com 4242
+
+The first shows `copies`: how many copies compared records with yours in the last 15 minutes. The port carries only Reticulum traffic for this program. Your server doesn't relay other people's traffic.
+
+## 5. Turn on the directory (optional)
 
 The directory needs [Cloudflare Turnstile](https://developers.cloudflare.com/turnstile/), a check that visitors are people. It works even if your domain isn't on Cloudflare.
 
@@ -38,7 +53,7 @@ The directory needs [Cloudflare Turnstile](https://developers.cloudflare.com/tur
 
 Without the keys the directory stays off and everything else works. Keep the secret key private. Only the directory page loads anything from Cloudflare. Pages opened from picture codes don't.
 
-## 5. Use your website in the app
+## 6. Use your website in the app
 
 In the app, open **My profile**, **Files and safety**, **Website for my picture codes**, and save `https://art.example.com`. Other artists can do the same if you list or confirm them.
 
@@ -63,9 +78,12 @@ Your data, keys and nginx site are kept.
 | Problem | What to check |
 |---|---|
 | The service stops | `sudo journalctl -u artsign -n 50` |
-| No connection to other copies | `sudo -u artsign ARTSIGN_HOME=/var/lib/artsign /opt/artsign/venv/bin/python /opt/artsign/app/artsign.py --check` tests the starter nodes. Outgoing TCP must be allowed, often on port 4242. No incoming port is needed except 80 and 443 |
+| Artists don't arrive | 1. Port 4242, step 4. 2. The artist's app must use your website, step 6, or another one that knows yours. 3. They must have chosen **Share my profile**. 4. `sudo journalctl -u artsign \| grep Status` shows what is connected |
+| No Reticulum connections | `sudo -u artsign ARTSIGN_HOME=/var/lib/artsign /opt/artsign/venv/bin/python /opt/artsign/app/artsign.py --check` tests the starter nodes. Outgoing TCP must be allowed, often on port 4242 |
 | "We can't find this signature here" | The artist isn't listed or confirmed by someone listed, or the record hasn't arrived. The artist should keep the app open |
 | The directory check fails | The widget's domain in Cloudflare must match yours, and the server must reach `challenges.cloudflare.com` |
+
+`AutoInterface ... No multicast echoes` messages from older versions are harmless.
 
 The first start can take a few minutes before other copies see it, because Reticulum does a one-time calculation.
 

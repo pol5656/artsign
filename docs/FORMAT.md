@@ -91,6 +91,8 @@ Off unless the host sets Cloudflare Turnstile keys. `POST /d/open` with `{token}
 
 Copies of the app exchange public keys, confirmations and revocations over Reticulum, destination `artsign.node.v1`. Nobody has a special role. Profiles and original artworks are never sent. Signed previews are sent only for art the artist added a code to, and a copy keeps only those by artists it follows.
 
+Copies meet in two ways. They connect straight to websites: `GET /node` returns `{app, node, port}`, where `node` is the Reticulum destination, reached with a TCP client interface on that port. And they hear each other's announcements over the public network. Websites pass on the addresses of other websites they have reached (`/hosts`).
+
 Each record has an id: `K0<fingerprint>` for a key, `K1<fingerprint>` for a revoked key, `V<voucher><subject>` for a confirmation, `L<fingerprint><updated>` for a directory entry. Requests, all open to anyone:
 
 | Path | Data | Answer |
@@ -103,6 +105,7 @@ Each record has an id: `K0<fingerprint>` for a key, `K1<fingerprint>` for a revo
 | `/work` | id | `{asc, preview, key}` or `{}` |
 | `/offer` | list from `/works` | the ones it wants |
 | `/pwork` | `{asc, preview, key}` | whether it kept it |
+| `/hosts` | none | addresses of websites it has reached |
 | `/who` | fingerprints | their keys, confirmations about them and the keys of whoever confirmed them |
 
 Every copy verifies every record before it keeps or passes it on, and the page verifies it again. A revoked key replaces the key and can't be replaced back. A node may withhold or delay records, but can't forge them. Reticulum's own encryption is not post-quantum. That doesn't weaken the records, which are public and carry post-quantum signatures.

@@ -20,8 +20,9 @@ if [ "$SRC" != "$DIR" ]; then rm -rf "$DIR/app" "$DIR/web"; cp -r "$SRC/app" "$D
 [ -x "$DIR/venv/bin/python" ] || python3 -m venv "$DIR/venv"
 "$DIR/venv/bin/pip" install --quiet --disable-pip-version-check -r "$DIR/app/requirements.txt"
 
+echo "https://$DOMAIN" > "$DATA/address.txt"
 if [ -n "$ARTIST" ] && ! grep -qis "^$ARTIST" "$DATA/artists.txt"; then echo "$ARTIST" >> "$DATA/artists.txt"; fi
-chown artsign:artsign "$DATA/artists.txt"
+chown artsign:artsign "$DATA/artists.txt" "$DATA/address.txt"
 [ -e /etc/artsign.env ] || install -m 600 "$SRC/deploy/artsign.env.example" /etc/artsign.env
 install -m 644 "$SRC/deploy/artsign.service" /etc/systemd/system/artsign.service
 systemctl daemon-reload; systemctl enable --quiet artsign; systemctl restart artsign
@@ -37,6 +38,8 @@ cat <<END
 
 Art Sign is installed.
 1. Add HTTPS, if you haven't yet:   sudo certbot --nginx -d $DOMAIN
+   Then open TCP port 4242, so the app can connect. With ufw: sudo ufw allow 4242/tcp
+   Your provider may have its own firewall too.
 2. Turn on the directory:           sudo nano /etc/artsign.env   then   sudo systemctl restart artsign
-3. See that it runs:                sudo journalctl -u artsign -n 30
+3. See that it runs:                sudo journalctl -u artsign | grep Status
 END
