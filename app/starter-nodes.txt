@@ -1,0 +1,13 @@
+# Public Reticulum nodes run by volunteers, used only to get connected the first time.
+# After that the app finds and remembers other nodes by itself.
+# One host:port per line. Test them with: artsign.py --check
+# More at https://directory.rns.recipes and https://rmap.world
+rmap.world:4242
+reticulum.me:4242
+reticulum.nepamesh.com:4242
+reticulum.betweentheborders.com:4242
+solarpunk.au:4242
+reticulum.thecryptosquid.com:4242
+reticulumbg.duckdns.org:4242
+reticulum.ghostrack.io:1381
+193.26.158.230:4965

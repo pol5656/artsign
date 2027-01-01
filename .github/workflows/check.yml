@@ -1,0 +1,16 @@
+name: Check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  pages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - run: npm ci --ignore-scripts
+        working-directory: web
+      - name: The built pages must match their source
+        run: python3 web/build.py --check
+      - run: python3 -m py_compile app/artsign.py && bash -n deploy/install.sh

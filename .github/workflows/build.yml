@@ -1,0 +1,22 @@
+# Makes double-click apps. Run it from the Actions tab, then download the results.
+name: Build apps
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements.txt pyinstaller
+        working-directory: app
+      - run: python build.py
+        working-directory: app
+      - uses: actions/upload-artifact@v4
+        with: {name: "ArtSign-${{ runner.os }}", path: app/dist/*}

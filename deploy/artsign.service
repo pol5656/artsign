@@ -1,0 +1,24 @@
+[Unit]
+Description=Art Sign website and node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=artsign
+Environment=ARTSIGN_HOME=/var/lib/artsign
+EnvironmentFile=-/etc/artsign.env
+StateDirectory=artsign
+StateDirectoryMode=0700
+ExecStart=/opt/artsign/venv/bin/python /opt/artsign/app/artsign.py --node --web 127.0.0.1:47880
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

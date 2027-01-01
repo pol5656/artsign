@@ -1,0 +1,7 @@
+{
+  "name": "artsign-web",
+  "private": true,
+  "description": "Libraries built into the Art Sign pages",
+  "license": "MIT",
+  "dependencies": {"jsqr": "1.4.0", "openpgp": "6.4.0", "qrcode-generator": "2.0.4"}
+}

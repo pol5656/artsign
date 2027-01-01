@@ -1,0 +1,11 @@
+node_modules/
+__pycache__/
+venv/
+/app/dist/
+/app/build/
+*.spec
+*.env
+# Never commit profiles, private keys or emergency files
+*.artkey
+*.art
+*PRIVATE*.asc
